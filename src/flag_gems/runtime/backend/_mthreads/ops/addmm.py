@@ -86,6 +86,7 @@ def _prepare_bias(bias, out):
         ),
     ],
     key=["M", "N", "K"],
+    strategy=["align32_capped", "align32", "align32"],
     warmup=5,
     rep=5,
 )

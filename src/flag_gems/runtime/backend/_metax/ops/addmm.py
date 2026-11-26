@@ -37,6 +37,7 @@ _FALLBACK_KEYSET = torch._C.DispatchKeySet(
 @libtuner(
     configs=runtime.get_tuned_config("addmm"),
     key=["M", "N", "K"],
+    strategy=["align32_capped", "align32", "align32"],
 )
 @triton.heuristics(
     {

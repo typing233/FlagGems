@@ -192,6 +192,132 @@ def apply_rotary_pos_emb_inplace_kernel(
         tl.store(k_ptr + ordered_cols, y, mask=mask)  # In-place update
 
 
+@triton.jit(do_not_specialize=["n_tokens", "q_stride_s", "k_stride_s", "oq_stride_s", "ok_stride_s"])
+def _rotary_neox_inplace_fast_kernel(
+    oq_ptr,
+    ok_ptr,
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
+    pos_ptr,
+    n_tokens,
+    q_stride_s,
+    q_stride_h: tl.constexpr,
+    k_stride_s,
+    k_stride_h: tl.constexpr,
+    oq_stride_s,
+    oq_stride_h: tl.constexpr,
+    ok_stride_s,
+    ok_stride_h: tl.constexpr,
+    p_stride_s: tl.constexpr,
+    cos_stride_s: tl.constexpr,
+    sin_stride_s: tl.constexpr,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_K_HEADS: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    PADDED_HALF_DIM: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
+):
+    t_id = tl.program_id(0).to(tl.int64)
+    h_grp = tl.program_id(1)
+
+    pos_id = tl.load(pos_ptr + t_id * p_stride_s).to(tl.int64)
+    d_offs = tl.arange(0, PADDED_HALF_DIM)
+    EVEN_D: tl.constexpr = HALF_DIM == PADDED_HALF_DIM
+
+    if EVEN_D:
+        cos = tl.load(cos_ptr + pos_id * cos_stride_s + d_offs).to(tl.float32)[None, :]
+        sin = tl.load(sin_ptr + pos_id * sin_stride_s + d_offs).to(tl.float32)[None, :]
+    else:
+        d_mask = d_offs < HALF_DIM
+        cos = tl.load(cos_ptr + pos_id * cos_stride_s + d_offs, mask=d_mask, other=0.0).to(tl.float32)[None, :]
+        sin = tl.load(sin_ptr + pos_id * sin_stride_s + d_offs, mask=d_mask, other=0.0).to(tl.float32)[None, :]
+
+    h_offs = h_grp * HEADS_PER_CTA + tl.arange(0, HEADS_PER_CTA)
+    q_mask_h = h_offs < NUM_Q_HEADS
+    if h_grp * HEADS_PER_CTA < NUM_Q_HEADS:
+        q_base = q_ptr + t_id * q_stride_s + h_offs[:, None] * q_stride_h
+        oq_base = oq_ptr + t_id * oq_stride_s + h_offs[:, None] * oq_stride_h
+        if EVEN_D:
+            q1 = tl.load(q_base + d_offs[None, :], mask=q_mask_h[:, None], other=0.0).to(tl.float32)
+            q2 = tl.load(q_base + HALF_DIM + d_offs[None, :], mask=q_mask_h[:, None], other=0.0).to(tl.float32)
+            tl.store(oq_base + d_offs[None, :], (q1 * cos - q2 * sin).to(oq_ptr.dtype.element_ty), mask=q_mask_h[:, None])
+            tl.store(oq_base + HALF_DIM + d_offs[None, :], (q2 * cos + q1 * sin).to(oq_ptr.dtype.element_ty), mask=q_mask_h[:, None])
+        else:
+            qm = q_mask_h[:, None] & (d_offs[None, :] < HALF_DIM)
+            q1 = tl.load(q_base + d_offs[None, :], mask=qm, other=0.0).to(tl.float32)
+            q2 = tl.load(q_base + HALF_DIM + d_offs[None, :], mask=qm, other=0.0).to(tl.float32)
+            tl.store(oq_base + d_offs[None, :], (q1 * cos - q2 * sin).to(oq_ptr.dtype.element_ty), mask=qm)
+            tl.store(oq_base + HALF_DIM + d_offs[None, :], (q2 * cos + q1 * sin).to(oq_ptr.dtype.element_ty), mask=qm)
+
+    k_idx = h_offs - NUM_Q_HEADS
+    k_mask_h = (k_idx >= 0) & (k_idx < NUM_K_HEADS)
+    if (h_grp + 1) * HEADS_PER_CTA > NUM_Q_HEADS:
+        safe_k_idx = tl.where(k_mask_h, k_idx, 0)
+        k_base = k_ptr + t_id * k_stride_s + safe_k_idx[:, None] * k_stride_h
+        ok_base = ok_ptr + t_id * ok_stride_s + safe_k_idx[:, None] * ok_stride_h
+        if EVEN_D:
+            k1 = tl.load(k_base + d_offs[None, :], mask=k_mask_h[:, None], other=0.0).to(tl.float32)
+            k2 = tl.load(k_base + HALF_DIM + d_offs[None, :], mask=k_mask_h[:, None], other=0.0).to(tl.float32)
+            tl.store(ok_base + d_offs[None, :], (k1 * cos - k2 * sin).to(ok_ptr.dtype.element_ty), mask=k_mask_h[:, None])
+            tl.store(ok_base + HALF_DIM + d_offs[None, :], (k2 * cos + k1 * sin).to(ok_ptr.dtype.element_ty), mask=k_mask_h[:, None])
+        else:
+            km = k_mask_h[:, None] & (d_offs[None, :] < HALF_DIM)
+            k1 = tl.load(k_base + d_offs[None, :], mask=km, other=0.0).to(tl.float32)
+            k2 = tl.load(k_base + HALF_DIM + d_offs[None, :], mask=km, other=0.0).to(tl.float32)
+            tl.store(ok_base + d_offs[None, :], (k1 * cos - k2 * sin).to(ok_ptr.dtype.element_ty), mask=km)
+            tl.store(ok_base + HALF_DIM + d_offs[None, :], (k2 * cos + k1 * sin).to(ok_ptr.dtype.element_ty), mask=km)
+
+
+@torch.library.custom_op("flag_gems::_rotary_neox_fast_op", mutates_args=())
+def _rotary_neox_fast_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n_tokens, q_heads, head_dim = q.shape
+    k_heads = k.shape[1]
+    oq = torch.empty((n_tokens, q_heads, head_dim), device=q.device, dtype=q.dtype)
+    ok = torch.empty((n_tokens, k_heads, head_dim), device=k.device, dtype=k.dtype)
+    if n_tokens == 0:
+        return oq, ok
+    half_dim = head_dim // 2
+    padded_half_dim = max(triton.next_power_of_2(half_dim), 16)
+    heads_per_cta = 4
+    num_warps = 2 if padded_half_dim * heads_per_cta <= 256 else 4
+    grid = (n_tokens, triton.cdiv(q_heads + k_heads, heads_per_cta))
+    with torch_device_fn.device(q.device):
+        _rotary_neox_inplace_fast_kernel[grid](
+            oq, ok, q, k, cos, sin, position_ids, n_tokens,
+            q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+            oq.stride(0), oq.stride(1), ok.stride(0), ok.stride(1),
+            position_ids.stride(0), cos.stride(0), sin.stride(0),
+            NUM_Q_HEADS=q_heads, NUM_K_HEADS=k_heads,
+            HALF_DIM=half_dim, PADDED_HALF_DIM=padded_half_dim,
+            HEADS_PER_CTA=heads_per_cta, num_warps=num_warps,
+        )
+    return oq, ok
+
+
+@_rotary_neox_fast_op.register_fake
+def _(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n_tokens, q_heads, head_dim = q.shape
+    k_heads = k.shape[1]
+    return (
+        q.new_empty((n_tokens, q_heads, head_dim)),
+        k.new_empty((n_tokens, k_heads, head_dim)),
+    )
+
+
 def apply_rotary_pos_emb(
     q,
     k,
@@ -216,7 +342,8 @@ def apply_rotary_pos_emb(
         q_embed: (*, q_heads, head_dim)
         k_embed: (*, k_heads, head_dim)
     """
-    logger.debug("GEMS ROTARY_POS_EMBEDDING")
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS ROTARY_POS_EMBEDDING")
     assert (
         k.shape[-1] == q.shape[-1]
     ), f"q and k must have the same last dimension, got {q.shape} and {k.shape}"
@@ -245,11 +372,14 @@ def apply_rotary_pos_emb(
             position_ids.shape == q.shape[:-2]
         ), f"position_ids must have the same length as q, got {position_ids.shape} and {q.shape[:-2]}"
 
-        position_ids = position_ids.view(-1)
+        if position_ids.ndim != 1:
+            position_ids = position_ids.reshape(-1)
         seq_len = None
 
-    q = q.view(-1, q.shape[-2], q.shape[-1])
-    k = k.view(-1, k.shape[-2], k.shape[-1])
+    if q.ndim != 3:
+        q = q.reshape(-1, q.shape[-2], q.shape[-1])
+    if k.ndim != 3:
+        k = k.reshape(-1, k.shape[-2], k.shape[-1])
 
     n_tokens, q_heads, head_dim = q.shape
 
@@ -257,6 +387,38 @@ def apply_rotary_pos_emb(
     padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
 
     if inplace:
+        k_heads = k.shape[-2]
+        if (
+            not rotary_interleaved
+            and position_ids is not None
+            and q.stride(-1) == 1
+            and k.stride(-1) == 1
+            and head_dim % 2 == 0
+        ):
+            if not torch.compiler.is_compiling() and n_tokens == 0:
+                return q.view(q_shape), k.view(k_shape)
+            if torch.compiler.is_compiling() and not torch.is_grad_enabled():
+                oq, ok = _rotary_neox_fast_op(q, k, cos, sin, position_ids)
+                return oq.view(q_shape), ok.view(k_shape)
+            half_dim = head_dim // 2
+            padded_half_dim = max(triton.next_power_of_2(half_dim), 16)
+            total_heads = q_heads + k_heads
+            heads_per_cta = 4
+            num_warps = 2 if padded_half_dim * heads_per_cta <= 256 else 4
+            grid = (n_tokens, triton.cdiv(total_heads, heads_per_cta))
+            p_stride = position_ids.stride(0)
+            with torch_device_fn.device(q.device):
+                _rotary_neox_inplace_fast_kernel[grid](
+                    q, k, q, k, cos, sin, position_ids, n_tokens,
+                    q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+                    q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+                    p_stride, cos.stride(0), sin.stride(0),
+                    NUM_Q_HEADS=q_heads, NUM_K_HEADS=k_heads,
+                    HALF_DIM=half_dim, PADDED_HALF_DIM=padded_half_dim,
+                    HEADS_PER_CTA=heads_per_cta, num_warps=num_warps,
+                )
+            return q.view(q_shape), k.view(k_shape)
+
         grid = (n_tokens,)
         with torch_device_fn.device(q.device):
             apply_rotary_pos_emb_inplace_kernel[grid](

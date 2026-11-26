@@ -43,7 +43,7 @@ def _accumulate_dot(
 @libtuner(
     configs=runtime.get_tuned_config("addmm"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
+    strategy=["align32_capped", "align32", "align32", "align32", "align32"],
     warmup=5,
     rep=10,
     flagtune_op_name="addmm",

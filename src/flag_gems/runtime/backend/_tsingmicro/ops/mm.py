@@ -29,8 +29,7 @@ logger = logging.getLogger(__name__)
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K", "stride_am", "stride_bk", "stride_ak", "stride_bn"],
-    strategy=[
-        "align32",
+    strategy=["align32_capped",
         "align32",
         "align32",
         "align32",

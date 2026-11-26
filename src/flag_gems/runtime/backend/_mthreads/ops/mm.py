@@ -67,7 +67,7 @@ def prev_multiple_of(a, b):
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
+    strategy=["align32_capped", "align32", "align32", "align32", "align32"],
     warmup=5,
     rep=5,
     flagtune_op_name="mm",
@@ -164,7 +164,7 @@ def mm_kernel(
         triton.Config({"BLOCK_M": 128, "BLOCK_K": 64}),
     ],
     key=["M", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "default"],
+    strategy=["align32_capped", "align32", "align32", "default"],
     warmup=5,
     rep=5,
     flagtune_op_name="mm",
@@ -349,7 +349,7 @@ def sqmma_descriptor_pre_hook(nargs):
         )
     ],
     key=["M", "N", "K", "dtype"],
-    strategy=["align32", "align32", "align32", "default"],
+    strategy=["align32_capped", "align32", "align32", "default"],
     warmup=5,
     rep=5,
     flagtune_op_name="mm",

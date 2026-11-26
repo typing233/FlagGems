@@ -29,6 +29,7 @@ from typing import (
 )
 
 import sqlalchemy
+import sqlalchemy.exc
 import sqlalchemy.ext.automap
 import sqlalchemy.orm
 import triton
@@ -145,7 +146,14 @@ class SQLPersistantModel(PersistantModel):
         AutoBase: sqlalchemy.ext.automap.AutomapBase = (
             sqlalchemy.ext.automap.automap_base()
         )
-        AutoBase.prepare(engine)
+        # Reflect only the requested table.  Reflecting the whole database costs
+        # O(number of tuned kernels) (hundreds of tables -> about a second) and
+        # was paid on the hot path for every kernel seen for the first time in a
+        # process.
+        try:
+            AutoBase.prepare(engine, reflection_options={"only": [name]})
+        except sqlalchemy.exc.InvalidRequestError:
+            return None  # table does not exist (yet)
         ModelCls: Optional[Type[Base]] = AutoBase.classes.get(name)
         return ModelCls
 
@@ -333,6 +341,11 @@ class SQLPersistantModel(PersistantModel):
             with RollbackSession(self.engine) as session:
                 existing: Optional[Base] = session.get(ConfigCls, key_dict)
                 if existing is not None:
+                    # overwrite: the caller re-tuned this key (stale or invalid config)
+                    for k, v in config.items():
+                        if hasattr(existing, k):
+                            setattr(existing, k, v)
+                    session.commit()
                     return
                 session.add(ConfigCls(**key_dict, **config))
                 session.commit()

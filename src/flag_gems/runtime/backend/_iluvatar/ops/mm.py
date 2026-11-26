@@ -47,10 +47,36 @@ def _to_tl_type(ty):
     return getattr(tl, str(ty).split(".")[-1])
 
 
+def _reset_splitk_output(args, reset_only=False):
+    if reset_only:
+        return
+    out = args.get("C", None)
+    if out is not None:
+        out.zero_()
+
+
+def _with_splitk_prehook(configs):
+    out = []
+    for cfg in configs:
+        if int(cfg.kwargs.get("BLOCK_M", 16)) < 16 or int(cfg.kwargs.get("BLOCK_N", 16)) < 16:
+            continue
+        if int(cfg.kwargs.get("SPLIT_K", 1)) > 1 and cfg.pre_hook is None:
+            cfg = triton.Config(
+                dict(cfg.kwargs),
+                num_warps=cfg.num_warps,
+                num_stages=cfg.num_stages,
+                num_ctas=cfg.num_ctas,
+                pre_hook=_reset_splitk_output,
+            )
+        out.append(cfg)
+    return out
+
+
 @libentry()
 @libtuner(
-    configs=runtime.get_tuned_config("mm"),
+    configs=_with_splitk_prehook(runtime.get_tuned_config("mm")),
     key=["M", "N", "K"],
+    strategy=["align32_capped", "align32", "align32"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
@@ -205,6 +231,19 @@ def mm_kernel(
 
 def _launch_mm(a, b, c, M, N, K):
     """Launch Triton matmul _kernel; c must be pre-allocated."""
+    if (
+        a.dtype == b.dtype
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.stride(1) == 1
+        and b.stride(0) == 1
+        and b.stride(1) == K
+        and c.stride(0) == N
+        and c.stride(1) == 1
+    ):
+        from .linear import linear_nt_dispatch
+
+        return linear_nt_dispatch(a, b.t(), None, out=c)
+
     ab_dtype = get_higher_dtype(a.dtype, b.dtype)
     acc_dtype_tl = tl.float32
     ab_dtype_tl = _to_tl_type(ab_dtype)

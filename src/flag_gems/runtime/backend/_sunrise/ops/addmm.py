@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 @libtuner(
     configs=runtime.get_tuned_config("addmm"),
     key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    strategy=["align32_capped", "align32", "align32"],
     warmup=5,
     rep=10,
 )

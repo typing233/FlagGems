@@ -51,6 +51,7 @@ from flag_gems.fused.fp8_fp4_mega_moe import (
 from flag_gems.fused.fp8_fp4_mqa_logits import fp8_fp4_mqa_logits
 from flag_gems.fused.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
 from flag_gems.fused.fused_add_rms_norm import fused_add_rms_norm
+from flag_gems.fused.fused_swiglu_proj import fused_swiglu_proj
 from flag_gems.fused.fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
     fused_deepseek_v4_qnorm_rope_kv_rope_insert,
 )
@@ -109,8 +110,13 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
 from flag_gems.fused.swiglu import dswiglu, swiglu
 from flag_gems.fused.top_k_per_row_decode import top_k_per_row_decode
 from flag_gems.fused.top_k_per_row_prefill import top_k_per_row_prefill
+from flag_gems.fused.top_p_sampling import top_p_sampling_from_logits
 from flag_gems.fused.topk_softmax import topk_softmax
 from flag_gems.fused.topk_softplus_sqrt import topk_softplus_sqrt
+from flag_gems.fused.topk_topp_sampler import (
+    apply_top_k_top_p,
+    topk_topp_random_sample,
+)
 from flag_gems.fused.unpack_seq import unpack_seq_triton
 from flag_gems.fused.weight_norm import weight_norm
 
@@ -119,6 +125,7 @@ __all__ = [
     "act_quant_triton",
     "apply_repetition_penalties",
     "apply_rotary_pos_emb",
+    "apply_top_k_top_p",
     "beam_search_score",
     "beam_search_score_",
     "bf16_paged_mqa_logits",
@@ -145,6 +152,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "fused_add_rms_norm",
+    "fused_swiglu_proj",
     "fused_deepseek_v4_qnorm_rope_kv_rope_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
     "fused_experts_impl",
@@ -190,8 +198,10 @@ __all__ = [
     "swiglu",
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
+    "top_p_sampling_from_logits",
     "topk_softmax",
     "topk_softplus_sqrt",
+    "topk_topp_random_sample",
     "triton_sparse_mla_fwd_interface",
     "unpack_seq_triton",
     "weight_norm",

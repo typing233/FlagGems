@@ -520,6 +520,13 @@ class LibTuner(triton.runtime.Autotuner):
             f"{BENCHMARK_CACHE_SCHEMA_VERSION}"
         )
         self.cache: ConfigCache = libcache[self.config_table_name]
+        try:
+            import inspect as _inspect
+
+            _src_fn = self.base_fn.fn if hasattr(self.base_fn, "fn") else self.base_fn
+            self._uses_dot = "tl.dot" in _inspect.getsource(_src_fn)
+        except Exception:
+            self._uses_dot = True
 
     def _make_config_table_name(self) -> str:
         """Namespace best configs by selection mode and timing protocol."""
@@ -950,6 +957,30 @@ class LibTuner(triton.runtime.Autotuner):
         finally:
             self.nargs = original_nargs
 
+    def _config_known(self, config):
+        """True when `config` (from the persistent cache) is one of the current candidates."""
+        if config is None:
+            return False
+        kw = config.all_kwargs()
+        for c in self.configs:
+            if c.all_kwargs() == kw:
+                return True
+        return len(self.configs) == 0
+
+    def _bench(self, *args, config, **meta):
+        """Benchmark one candidate.  The flagtree AABS pass shrinks block sizes to the actual
+        problem size; for kernels built on tl.dot that yields sub-MMA tiles (BLOCK_M < 16)
+        which are miscompiled on some backends, so AABS is disabled for those kernels."""
+        knobs = getattr(triton, "knobs", None)
+        auto = getattr(getattr(knobs, "autotuning", None), "adjust_block_size", None)
+        if not getattr(self, "_uses_dot", False) or not auto:
+            return super()._bench(*args, config=config, **meta)
+        knobs.autotuning.adjust_block_size = False
+        try:
+            return super()._bench(*args, config=config, **meta)
+        finally:
+            knobs.autotuning.adjust_block_size = True
+
     def run(self, *args, **kwargs):
         """Select and launch a config under the current scoped run mode.
 
@@ -983,7 +1014,13 @@ class LibTuner(triton.runtime.Autotuner):
             _args = {k: v for k, v in all_args.items() if k in self.arg_names}
             config_key = self.get_key(_args)
             benchmark_key = self.get_benchmark_key(_args)
-            if bypass_config_cache or config_key not in self.cache:
+            _mem = self.__dict__.get("_mem_cache")
+            if _mem is None:
+                _mem = self._mem_cache = {}
+            _hit = None if bypass_config_cache else _mem.get(config_key)
+            if _hit is not None:
+                config = _hit
+            elif bypass_config_cache or not self._config_known(self.cache.get(config_key)):
                 cache: BenchmarkCache = libcache[
                     self.benchmark_table_name, benchmark_key
                 ]
@@ -1054,13 +1091,16 @@ class LibTuner(triton.runtime.Autotuner):
                 self.configs_timings = timings
             else:
                 config = self.cache[config_key]
-            if config.pre_hook is None:
-                cached_kwargs = config.all_kwargs()
-                for original_config in self.configs:
-                    if original_config.all_kwargs() == cached_kwargs:
-                        # Use the original config which has the pre_hook
-                        config = original_config
-                        break
+            if _hit is None:
+                if config.pre_hook is None:
+                    cached_kwargs = config.all_kwargs()
+                    for original_config in self.configs:
+                        if original_config.all_kwargs() == cached_kwargs:
+                            # Use the original config which has the pre_hook
+                            config = original_config
+                            break
+                if not bypass_config_cache:
+                    _mem[config_key] = config
         else:
             config = self.configs[0]
         self.best_config = config
@@ -1372,6 +1412,20 @@ def align32_strategy(key: Union[int, float]) -> int:
     if key < 32:
         return 2 ** math.ceil(math.log2(key))
     return math.ceil(key / 32) * 32
+
+
+
+@LibTuner.register_strategy("align32_capped")
+def align32_capped_strategy(key: Union[int, float]) -> int:
+    """align32 below 256, next power of two above.
+
+    Large-M GEMM tile configs selected by the tuner are invariant in M (one config per
+    256..2048 range on the targets), while every distinct key costs a full benchmark
+    sweep on the serving path; bucketing keeps the number of sweeps bounded.
+    """
+    if key < 256:
+        return align32_strategy(key)
+    return 1 << (int(key) - 1).bit_length()
 
 
 @LibTuner.register_policy("default")

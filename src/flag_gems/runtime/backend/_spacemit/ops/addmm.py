@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 @libtuner(
     configs=runtime.get_tuned_config("addmm_spacemit"),
     key=["M", "N", "K"],
+    strategy=["align32_capped", "align32", "align32"],
 )
 @triton.jit
 def addmm_kernel(

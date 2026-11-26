@@ -52,12 +52,6 @@ def _prune_mm_dense_configs(configs, named_args, transposed_b=False, **kwargs):
             if block_m > 128 or block_n > 128 or pipeline != "cpasync":
                 continue
 
-        if (
-            pipeline == "cpasync"
-            and block_k >= 64
-            and (block_m == 128 or block_n == 128)
-        ):
-            continue
 
         if transposed_b and K % block_k != 0 and block_m == 256 and block_n == 256:
             continue
@@ -94,10 +88,13 @@ _prune_mm_dense_configs_nt = functools.partial(
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
+    strategy=["align32_capped", "align32", "align32", "align32", "align32"],
     prune_configs_by={"early_config_prune": _prune_mm_dense_configs},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    warmup=5,
+    rep=10,
 )
 @triton.heuristics(runtime.get_heuristic_config("mm"))
 @triton.heuristics(
@@ -249,10 +246,13 @@ def mm_kernel(
 @libtuner(
     configs=runtime.get_tuned_config("mm_nn"),
     key=["M", "N", "K"],
+    strategy=["align32_capped", "align32", "align32"],
     prune_configs_by={"early_config_prune": _prune_mm_dense_configs},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_nn",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    warmup=5,
+    rep=10,
 )
 @triton.heuristics(runtime.get_heuristic_config("mm"))
 @triton.heuristics(
@@ -330,10 +330,13 @@ def mm_kernel_nn(
 @libtuner(
     configs=runtime.get_tuned_config("mm_nt"),
     key=["M", "N", "K"],
+    strategy=["align32_capped", "align32", "align32"],
     prune_configs_by={"early_config_prune": _prune_mm_dense_configs_nt},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_nt",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    warmup=5,
+    rep=10,
 )
 @triton.heuristics(runtime.get_heuristic_config("mm"))
 @triton.heuristics(
@@ -421,6 +424,7 @@ def _prune_gemv_configs(configs, named_args, **kwargs):
 @libtuner(
     configs=[triton.Config({"BLOCK_M": 32, "BLOCK_K": 256})],
     key=["M", "K", "stride_am", "stride_bk"],
+    strategy=["align32_capped", "align32", "align32", "align32"],
     prune_configs_by={"early_config_prune": _prune_gemv_configs},
     flagtune_op_name="mm",
     flagtune_expand_op_name="gemv",
@@ -480,6 +484,7 @@ def gemv_mm(a, b, c, M, K):
 @libtuner(
     configs=runtime.get_tuned_config("gemv_k_parallel"),
     key=["M", "K", "stride_am", "stride_bk"],
+    strategy=["align32_capped", "align32", "align32", "align32"],
     flagtune_op_name="mm",
     flagtune_expand_op_name="gemv_k_parallel",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
@@ -660,10 +665,13 @@ def _prune_mm_splitk_two_step_configs(configs, named_args, **kwargs):
 @libtuner(
     configs=runtime.get_tuned_config("mm_splitk"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
+    strategy=["align32_capped", "align32", "align32", "align32", "align32"],
     pre_hook=_reset_splitk_output,
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_splitk",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    warmup=5,
+    rep=10,
 )
 @triton.jit
 def mm_kernel_splitk(
@@ -746,10 +754,13 @@ def splitk_mm(a, b, c, M, N, K):
 @libtuner(
     configs=runtime.get_tuned_config("mm_splitk_two_step"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
+    strategy=["align32_capped", "align32", "align32", "align32", "align32"],
     prune_configs_by={"early_config_prune": _prune_mm_splitk_two_step_configs},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_splitk_two_step",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    warmup=5,
+    rep=10,
 )
 @triton.jit
 def mm_kernel_splitk_partial(
@@ -1082,7 +1093,7 @@ def _splitk_mm_two_step_scenario(M, N, K):
     if K < 2048:
         return False
 
-    if N != 256:
+    if N % 16 != 0:
         return False
 
     split_k, output_tiles = _two_step_split_k(M, N, K)
@@ -1177,6 +1188,18 @@ def mm(a, b):
     # allocates output
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
+    if (
+        a.dtype == b.dtype
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.stride(1) == 1
+        and b.stride(0) == 1
+        and b.stride(1) == K
+        and c.stride(0) == N
+        and c.stride(1) == 1
+    ):
+        from .linear import linear_nt_dispatch
+
+        return linear_nt_dispatch(a, b.t(), None, out=c)
     if N == 1:
         if _gemv_k_parallel_scenario(M, K):
             return gemv_mm_k_parallel(a, b, c, M, K)
@@ -1207,6 +1230,18 @@ def mm_out(a, b, *, out):
     _, N = b.shape
     # allocates output
     c = out
+    if (
+        a.dtype == b.dtype
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.stride(1) == 1
+        and b.stride(0) == 1
+        and b.stride(1) == K
+        and c.stride(0) == N
+        and c.stride(1) == 1
+    ):
+        from .linear import linear_nt_dispatch
+
+        return linear_nt_dispatch(a, b.t(), None, out=c)
     if N == 1:
         if _gemv_k_parallel_scenario(M, K):
             return gemv_mm_k_parallel(a, b, c, M, K)

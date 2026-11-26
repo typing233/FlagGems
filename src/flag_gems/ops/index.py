@@ -18,8 +18,11 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -410,28 +413,26 @@ _index_func = IndexFunction()
 
 
 def generate_index_linearized_kernel(
-    inp_shape,
-    start_dim,
     indices_len,
     configs,
     kernel_name: str,
     code: IndentedBuffer,
 ):
-    """Generate a kernel for contiguous input with adjacent tensor indices."""
+    """Generate a kernel for contiguous input with adjacent tensor indices.
 
-    indexed_dims = [int(dim) for dim in inp_shape[start_dim : start_dim + indices_len]]
-    indexed_volume = _volume(indexed_dims)
-    indexed_strides = [
-        _volume(indexed_dims[pos + 1 :]) for pos in range(len(indexed_dims))
-    ]
-    suffix_size = _volume(inp_shape[start_dim + indices_len :])
+    The indexed extents (``dim{i}``), their strides inside the indexed block
+    (``istride{i}``), the indexed volume (``IVOL``) and the suffix size (``N``)
+    are runtime arguments, so one generated kernel serves every input shape
+    with the same number of index tensors: no code generation, compilation or
+    cache-table creation per shape.
+    """
 
     code.writeline("@libentry()")
     code.writeline("@libtuner(")
     with code.indent():
         _write_index_configs(code, configs)
         code.writeline('key=["M"],')
-        code.writeline('strategy=["align32"],')
+        code.writeline('strategy=["align32_capped"],')
         code.writeline("warmup=5,")
         code.writeline("rep=10,")
     code.writeline(")")
@@ -440,10 +441,10 @@ def generate_index_linearized_kernel(
     with code.indent():
         args = ["input_ptr,"]
         args += [f"indices{i}_ptr," for i in range(indices_len)]
+        args += ["out_ptr,", "M,", "N,", "IVOL,"]
+        args += [f"dim{i}," for i in range(indices_len)]
+        args += [f"istride{i}," for i in range(indices_len)]
         args += [
-            "out_ptr,",
-            "M,",
-            "N,",
             "BLOCK_SIZE0: tl.constexpr,",
             "BLOCK_SIZE1: tl.constexpr,",
         ]
@@ -465,36 +466,32 @@ def generate_index_linearized_kernel(
         code.writeline("index_mask = index_offsets < M")
         code.newline()
 
-        for i, dim in enumerate(indexed_dims):
+        for i in range(indices_len):
             code.writeline(
                 f"raw{i} = tl.load(indices{i}_ptr + index_offsets, mask=index_mask, other=0)"
             )
-            code.writeline(f"idx{i} = tl.where(raw{i} < 0, raw{i} + {dim}, raw{i})")
+            code.writeline(f"idx{i} = tl.where(raw{i} < 0, raw{i} + dim{i}, raw{i})")
         code.newline()
 
-        linear_terms = [f"idx{i} * {indexed_strides[i]}" for i in range(indices_len)]
-        valid_terms = [
-            f"(idx{i} >= 0) & (idx{i} < {indexed_dims[i]})" for i in range(indices_len)
-        ]
+        linear_terms = [f"idx{i} * istride{i}" for i in range(indices_len)]
+        valid_terms = [f"(idx{i} >= 0) & (idx{i} < dim{i})" for i in range(indices_len)]
         code.writeline(f"linear_index = {' + '.join(linear_terms)}")
         code.writeline(f"valid_index = {' & '.join(valid_terms)}")
         code.newline()
 
         code.writeline("src_offsets = (")
         with code.indent():
-            code.writeline(
-                f"(pid_p * {indexed_volume} + linear_index[:, None]) * {suffix_size}"
-            )
+            code.writeline("(pid_p * IVOL + linear_index[:, None]) * N")
             code.writeline("+ suffix_offsets[None, :]")
         code.writeline(")")
         code.writeline("out_offsets = (")
         with code.indent():
-            code.writeline(f"(pid_p * M + index_offsets[:, None]) * {suffix_size}")
+            code.writeline("(pid_p * M + index_offsets[:, None]) * N")
             code.writeline("+ suffix_offsets[None, :]")
         code.writeline(")")
         code.writeline(
             "mask = index_mask[:, None] & valid_index[:, None] & "
-            f"(suffix_offsets[None, :] < {suffix_size})"
+            "(suffix_offsets[None, :] < N)"
         )
         code.newline()
 
@@ -507,21 +504,24 @@ def generate_index_linearized_kernel(
 
 
 def generate_index_linearized_wrapper(
-    inp_shape,
-    start_dim,
     indices_len,
     wrapper_name: str,
     kernel_name: str,
     code: IndentedBuffer,
 ):
-    prefix_size = _volume(inp_shape[:start_dim])
-    suffix_size = _volume(inp_shape[start_dim + indices_len :])
-
     code.writeline(f"def {wrapper_name}(input, start_dim, indices, out):")
     with code.indent():
+        code.writeline("shape = input.shape")
         code.writeline("M = indices[0].numel()")
-        code.writeline(f"P = {prefix_size}")
-        code.writeline(f"N = {suffix_size}")
+        code.writeline("P = volume(shape[:start_dim])")
+        code.writeline(f"N = volume(shape[start_dim + {indices_len}:])")
+        code.writeline(
+            f"dims = [int(shape[start_dim + i]) for i in range({indices_len})]"
+        )
+        code.writeline(
+            f"strides = [volume(dims[i + 1:]) for i in range({indices_len})]"
+        )
+        code.writeline("IVOL = volume(dims)")
         code.newline()
         # Match the kernel axes: prefix, flattened index elements, suffix.
         code.writeline("grid = lambda meta: (")
@@ -535,7 +535,9 @@ def generate_index_linearized_wrapper(
         with code.indent():
             args = ["input,"]
             args += [f"indices[{i}]," for i in range(indices_len)]
-            args += ["out,", "M,", "N,"]
+            args += ["out,", "M,", "N,", "IVOL,"]
+            args += [f"dims[{i}]," for i in range(indices_len)]
+            args += [f"strides[{i}]," for i in range(indices_len)]
             code.writelines(args)
         code.writeline(")")
         code.writeline("return input")
@@ -558,22 +560,8 @@ def generate_linearized_code(
         raise ValueError("At least one non-None index tensor is required")
     configs = _index_candidate_configs(inp, start_dim, indices_len, tensor_indices)
     code = generate_imports(code)
-    generate_index_linearized_kernel(
-        tuple(inp.shape),
-        start_dim,
-        indices_len,
-        configs,
-        kernel_name,
-        code,
-    )
-    generate_index_linearized_wrapper(
-        tuple(inp.shape),
-        start_dim,
-        indices_len,
-        wrapper_name,
-        kernel_name,
-        code,
-    )
+    generate_index_linearized_kernel(indices_len, configs, kernel_name, code)
+    generate_index_linearized_wrapper(indices_len, wrapper_name, kernel_name, code)
     return code
 
 
@@ -618,16 +606,15 @@ class LinearizedAdjacentIndexFunction:
 
     def arg_key(self, *args, **kwargs):
         inp, start_dim, tensor_indices = args[0], int(args[1]), args[2]
-        inp_shape = "_".join(str(int(dim)) for dim in inp.shape)
         indices_len = len(tensor_indices)
-        index_len = int(tensor_indices[0].numel()) if tensor_indices else 0
-        suffix_size = _volume(inp.shape[start_dim + indices_len :])
-        index_bucket, suffix_bucket = _shape_bucket(index_len, suffix_size)
+        configs = _index_candidate_configs(inp, start_dim, indices_len, tensor_indices)
+        cfg_sig = "_".join(
+            f"{c.kwargs['BLOCK_SIZE0']}x{c.kwargs['BLOCK_SIZE1']}w{c.num_warps}s{c.num_stages}"
+            for c in configs
+        ) or "default"
         return (
-            f"inp_shape_{inp_shape}_start_dim_{start_dim}_"
-            f"indices_len_{indices_len}_"
-            f"dtype_{str(inp.dtype).replace('.', '_')}_"
-            f"m_{index_bucket}_n_{suffix_bucket}"
+            f"start_dim_{start_dim}_indices_len_{indices_len}_"
+            f"dtype_{str(inp.dtype).replace('.', '_')}_{cfg_sig}"
         )
 
 
@@ -687,8 +674,63 @@ def _run_linearized_adjacent_index(inp, indices):
     return out.contiguous()
 
 
+@triton.jit(do_not_specialize=["num_src_rows", "src_stride_0", "idx_stride_0"])
+def _fast_2d_row_gather_kernel(
+    SRC_PTR,
+    IDX_PTR,
+    OUT_PTR,
+    num_src_rows,
+    src_stride_0,
+    idx_stride_0,
+    COLS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    idx = tl.load(IDX_PTR + row * idx_stride_0).to(tl.int64)
+    idx = tl.where(idx < 0, idx + num_src_rows, idx)
+    src_row = SRC_PTR + idx * src_stride_0
+    out_row = OUT_PTR + row * COLS
+    for c0 in range(0, COLS, BLOCK_C):
+        cols = c0 + tl.arange(0, BLOCK_C)
+        mask = cols < COLS
+        val = tl.load(src_row + cols, mask=mask)
+        tl.store(out_row + cols, val, mask=mask)
+
+
 def index(inp, indices):
     logger.debug("GEMS INDEX")
+    if (
+        inp.ndim == 2
+        and (len(indices) == 1 or (len(indices) == 2 and indices[1] is None))
+        and isinstance(indices[0], torch.Tensor)
+        and indices[0].ndim == 1
+        and indices[0].dtype in (torch.int32, torch.int64)
+        and inp.stride(1) == 1
+    ):
+        idx = indices[0]
+        if idx.device != inp.device:
+            idx = idx.to(inp.device)
+        m_out = idx.shape[0]
+        cols = inp.shape[1]
+        out = torch.empty((m_out, cols), dtype=inp.dtype, device=inp.device)
+        if m_out == 0 or cols == 0 or inp.shape[0] == 0:
+            return out
+        block_c = min(2048, max(64, triton.next_power_of_2(cols)))
+        num_warps = 4 if block_c <= 1024 else 8
+        with torch_device_fn.device(inp.device):
+            _fast_2d_row_gather_kernel[(m_out,)](
+                inp,
+                idx,
+                out,
+                inp.shape[0],
+                inp.stride(0),
+                idx.stride(0),
+                COLS=cols,
+                BLOCK_C=block_c,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+        return out
     original_indices = list(indices)  # Save original indices for later checks
     indices = list(indices)
 
